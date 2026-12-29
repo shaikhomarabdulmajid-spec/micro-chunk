@@ -8,6 +8,7 @@ const els = {
   wordsRange: document.getElementById("words-per-chunk"),
   wordsVal: document.getElementById("words-per-chunk-val"),
   strategySelect: document.getElementById("strategy-select"),
+  fixedOption: document.getElementById("fixed-option"),
   semanticOption: document.getElementById("semantic-option"),
   status: document.getElementById("status"),
   progressTrack: document.getElementById("progress-track"),
@@ -128,15 +129,24 @@ function updateStreakForVisit() {
 
 
 const DEFAULT_DAILY_MB_LIMIT = 40; // must match the backend's DAILY_MB_LIMIT default
-const DEFAULT_SEMANTIC_LIMIT = 1; // must match the backend's SEMANTIC_DAILY_LIMIT default
 
 function applyUsage(usage) {
   if (!usage) return;
   els.usageBadge.textContent = `${usage.remaining_mb}MB left today`;
   els.usageBadge.classList.toggle("low", usage.remaining_mb <= 2);
 
+  if (usage.fixed_remaining !== undefined) {
+    els.fixedOption.textContent = usage.fixed_remaining > 0
+      ? `Structural (fast) — ${usage.fixed_remaining} left today`
+      : "Structural — used today, back tomorrow";
+  }
+
   if (usage.semantic_remaining !== undefined) {
-    if (usage.semantic_remaining > 0) {
+    if (usage.semantic_available === false) {
+      els.semanticOption.textContent = "Semantic — not available right now";
+      els.semanticOption.disabled = true;
+      if (els.strategySelect.value === "semantic") els.strategySelect.value = "fixed";
+    } else if (usage.semantic_remaining > 0) {
       els.semanticOption.textContent = `Semantic (topic-aware, PDF only) — ${usage.semantic_remaining} left today`;
       els.semanticOption.disabled = false;
     } else {
@@ -148,7 +158,7 @@ function applyUsage(usage) {
 }
 
 async function refreshUsageBadge() {
-  applyUsage({ remaining_mb: DEFAULT_DAILY_MB_LIMIT, limit_mb: DEFAULT_DAILY_MB_LIMIT, semantic_remaining: DEFAULT_SEMANTIC_LIMIT });
+  applyUsage({ remaining_mb: DEFAULT_DAILY_MB_LIMIT, limit_mb: DEFAULT_DAILY_MB_LIMIT });
   try {
     const res = await fetch(`${API_BASE_URL}/api/usage`);
     const data = await res.json();
@@ -209,6 +219,7 @@ async function startPdfJob(file) {
       { method: "POST", body: formData }
     );
     const data = await res.json();
+    if (res.status === 429) refreshUsageBadge();
     if (!res.ok) throw new Error(data.detail || "Something went wrong.");
 
     applyUsage(data.usage);
@@ -222,10 +233,6 @@ async function startPdfJob(file) {
     els.pdfStartBtn.hidden = true;
   } catch (err) {
     setStatus(err.message, "error");
-    const msg = (err.message || "").toLowerCase();
-    if (msg.includes("daily free limit") || msg.includes("free semantic chunking")) {
-      refreshUsageBadge();
-    }
   } finally {
     hideProgress();
     setProcessing(false);

@@ -1,7 +1,9 @@
+import logging
 import os
 import re
 from collections import defaultdict
 from datetime import date
+from importlib.util import find_spec
 
 import pymupdf as fitz  # PyMuPDF - aliased since the rest of the file uses fitz.*
 from fastapi import FastAPI, UploadFile, File, HTTPException, Request
@@ -40,6 +42,11 @@ DAILY_MB_LIMIT = float(os.environ.get("DAILY_MB_LIMIT", 40))
 FIXED_DAILY_LIMIT = int(os.environ.get("FIXED_DAILY_LIMIT", 1))
 SEMANTIC_DAILY_LIMIT = int(os.environ.get("SEMANTIC_DAILY_LIMIT", 1))
 
+# Semantic mode needs the optional packages in requirements-semantic.txt. When
+# they are not installed it must not count as an available use: a request
+# routed to it fails over to structural, so the daily limit would never run out.
+SEMANTIC_AVAILABLE = find_spec("sentence_transformers") is not None
+
 app = FastAPI(title="MicroChunk API")
 
 app.add_middleware(
@@ -72,12 +79,13 @@ def _client_key(request: Request) -> str:
 
 def _quota_snapshot(record: dict) -> dict:
     remaining_mb = max(0.0, DAILY_MB_LIMIT - record["used_mb"])
-    remaining_semantic = max(0, SEMANTIC_DAILY_LIMIT - record["semantic_count"])
+    remaining_semantic = max(0, SEMANTIC_DAILY_LIMIT - record["semantic_count"]) if SEMANTIC_AVAILABLE else 0
     remaining_fixed = max(0, FIXED_DAILY_LIMIT - record["fixed_count"])
     return {
         "used_mb": round(record["used_mb"], 2),
         "limit_mb": DAILY_MB_LIMIT,
         "remaining_mb": round(remaining_mb, 2),
+        "semantic_available": SEMANTIC_AVAILABLE,
         "semantic_used": record["semantic_count"],
         "semantic_limit": SEMANTIC_DAILY_LIMIT,
         "semantic_remaining": remaining_semantic,
@@ -157,16 +165,13 @@ async def chunk_pdf(
     if len(raw) > MAX_PDF_BYTES:
         raise HTTPException(status_code=413, detail="PDF is larger than the 10MB limit.")
 
-    mb_cost = len(raw) / (1024 * 1024)
-    quota = _check_and_charge(request, mb_cost)
-
     # Both strategies are capped at their own daily allowance. If the one
     # requested is spent, try the other before giving up entirely - a demo
     # should degrade gracefully, not hard-fail just because you already
     # tried one mode a moment ago. Only errors out if BOTH are spent.
     today_record = _get_today_record(request)
     fixed_ok = today_record["fixed_count"] < FIXED_DAILY_LIMIT
-    semantic_ok = today_record["semantic_count"] < SEMANTIC_DAILY_LIMIT
+    semantic_ok = SEMANTIC_AVAILABLE and today_record["semantic_count"] < SEMANTIC_DAILY_LIMIT
 
     if strategy == "fixed" and not fixed_ok and semantic_ok:
         effective_strategy = "semantic"
@@ -177,17 +182,19 @@ async def chunk_pdf(
     else:
         raise HTTPException(
             status_code=429,
-            detail=(
-                f"Today's free chunking uses are spent "
-                f"({FIXED_DAILY_LIMIT} structural + {SEMANTIC_DAILY_LIMIT} semantic). "
-                f"Come back tomorrow!"
-            ),
+            detail="Today's free chunking uses are spent. Come back tomorrow!",
         )
+
+    # Charged only once we know the job will run, so a refused upload costs nothing.
+    _check_and_charge(request, len(raw) / (1024 * 1024))
 
     used_semantic = False
     fallback_reason = None
     if effective_strategy != strategy:
-        fallback_reason = f"'{strategy}' mode's free use for today is spent - used {effective_strategy} instead."
+        if strategy == "semantic" and not SEMANTIC_AVAILABLE:
+            fallback_reason = "Semantic mode isn't available on this server - used structural chunking instead."
+        else:
+            fallback_reason = f"'{strategy}' mode's free use for today is spent - used {effective_strategy} instead."
 
     try:
         with fitz.open(stream=raw, filetype="pdf") as pdf:
@@ -224,12 +231,13 @@ async def chunk_pdf(
                 try:
                     chunks = semantic_chunk_sections(page_lines_iter(), max_words=words_per_chunk)
                     used_semantic = True
-                except Exception as exc:
+                except Exception:
                     # A demo should never just break because the embedding
                     # model failed to load or run - fall back to the
                     # reliable structural chunker and say so honestly,
                     # rather than surfacing a raw error mid-presentation.
-                    fallback_reason = f"semantic chunking failed ({exc}), used structural chunking instead"
+                    logging.exception("semantic chunking failed")
+                    fallback_reason = "Semantic chunking failed - used structural chunking instead."
                     chunks = list(chunk_sections(page_lines_iter(), words_per_chunk=words_per_chunk))
             else:
                 chunks = list(chunk_sections(page_lines_iter(), words_per_chunk=words_per_chunk))
